@@ -48,10 +48,11 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if git diff --quiet -- data/sunshine-coast-streets.csv; then
+          git add data/sunshine-coast-streets.csv
+          # --cached so a brand-new (untracked) CSV is detected, not just edits.
+          if git diff --cached --quiet -- data/sunshine-coast-streets.csv; then
             echo "No changes to data/sunshine-coast-streets.csv"
             exit 0
           fi
-          git add data/sunshine-coast-streets.csv
           git commit -m "data: regenerate Sunshine Coast streets CSV from OpenStreetMap"
           git push
