@@ -27,10 +27,15 @@ const OUTPUT = join(ROOT, 'data', 'sunshine-coast-streets.csv');
 const ENDPOINTS = process.env.OVERPASS_URL
 	? [process.env.OVERPASS_URL]
 	: [
-			'https://overpass-api.de/api/interpreter',
 			'https://overpass.kumi.systems/api/interpreter',
+			'https://overpass-api.de/api/interpreter',
 			'https://overpass.openstreetmap.fr/api/interpreter',
 		];
+
+// Overpass/OSM services reject requests without a descriptive User-Agent (HTTP 403),
+// so always identify the tool per the OSM usage policy.
+const USER_AGENT =
+	'venice-ai-mcp streets builder (https://github.com/mitchd00/venice-ai-mcp)';
 
 // Bounding box covering the Sunshine Coast region (south,west,north,east) used to
 // disambiguate suburb names that also exist elsewhere in Australia.
@@ -81,34 +86,41 @@ function streetType(name) {
 }
 
 function query(suburb) {
-	// Prefer an admin-level 10 locality boundary; fall back to any administrative
-	// boundary with the name inside the Sunshine Coast bbox.
+	// Use the prebuilt area index (cheap on the server) for the admin-level 10
+	// locality; the bbox on the ways disambiguates same-named localities elsewhere
+	// in Australia. Falls back to any admin boundary with the name if level 10 is
+	// absent.
 	return `[out:json][timeout:180];
 (
-  relation["boundary"="administrative"]["admin_level"="10"]["name"="${suburb}"](${BBOX});
-  relation["boundary"="administrative"]["name"="${suburb}"](${BBOX});
-)->.b;
-.b map_to_area->.a;
-way(area.a)["highway"]["name"];
+  area["name"="${suburb}"]["boundary"="administrative"]["admin_level"="10"];
+  area["name"="${suburb}"]["boundary"="administrative"];
+)->.a;
+way(area.a)["highway"]["name"](${BBOX});
 out tags;`;
 }
 
 async function overpass(suburb) {
 	const body = new URLSearchParams({ data: query(suburb) });
+	const headers = { 'User-Agent': USER_AGENT, 'Content-Type': 'application/x-www-form-urlencoded' };
 	let lastError;
-	for (const endpoint of ENDPOINTS) {
-		for (let attempt = 1; attempt <= 3; attempt++) {
+	// A rate-limited / UA-rejected mirror should be waited out, not abandoned after
+	// one poke — loop the endpoints several times with growing backoff.
+	for (let round = 1; round <= 4; round++) {
+		for (const endpoint of ENDPOINTS) {
 			try {
-				const res = await fetch(endpoint, { method: 'POST', body });
-				if (res.status === 429 || res.status === 504) {
-					await sleep(5000 * attempt);
+				const res = await fetch(endpoint, { method: 'POST', body, headers });
+				if (res.status === 429 || res.status === 403 || res.status === 504) {
+					const retryAfter = Number(res.headers.get('retry-after'));
+					const wait = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 15000 * round;
+					lastError = new Error(`HTTP ${res.status} from ${endpoint}`);
+					await sleep(wait);
 					continue;
 				}
 				if (!res.ok) throw new Error(`HTTP ${res.status} from ${endpoint}`);
 				return await res.json();
 			} catch (err) {
 				lastError = err;
-				await sleep(2000 * attempt);
+				await sleep(3000 * round);
 			}
 		}
 	}
@@ -121,6 +133,7 @@ async function main() {
 	const suburbs = parseCsv(readFileSync(INPUT, 'utf8'));
 	const rows = [];
 	const summary = [];
+	const errored = [];
 
 	for (const { suburb, postcode, lga } of suburbs) {
 		process.stderr.write(`Fetching ${suburb} (${postcode})… `);
@@ -136,6 +149,7 @@ async function main() {
 		} catch (err) {
 			process.stderr.write(`ERROR: ${err.message}\n`);
 			summary.push(`${suburb}: ERROR (${err.message})`);
+			errored.push(suburb);
 			continue;
 		}
 		const sorted = [...names].sort((a, b) => a.localeCompare(b));
@@ -144,7 +158,7 @@ async function main() {
 		}
 		process.stderr.write(`${sorted.length} streets\n`);
 		summary.push(`${suburb}: ${sorted.length}`);
-		await sleep(1500); // be polite to the public Overpass mirrors
+		await sleep(2000); // be polite to the public Overpass mirrors
 	}
 
 	const header = ['suburb', 'postcode', 'street_name', 'street_type', 'lga'];
@@ -160,6 +174,15 @@ async function main() {
 		process.stderr.write(
 			`\nWARNING: ${empty.length} suburb(s) returned no streets — check the name spelling ` +
 				`or OSM boundary coverage:\n  ${empty.join('\n  ')}\n`,
+		);
+	}
+
+	// Fail loudly if any suburb could not be fetched, so CI stays red and the
+	// commit step is skipped — we never publish a partial CSV as if it were complete.
+	if (errored.length) {
+		throw new Error(
+			`${errored.length} suburb(s) failed to fetch from Overpass: ${errored.join(', ')}. ` +
+				`Not committing a partial dataset.`,
 		);
 	}
 }
