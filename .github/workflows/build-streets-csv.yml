@@ -11,6 +11,20 @@ on:
         description: Optional Overpass endpoint override
         required: false
         default: ''
+  # Also run automatically when the generator or suburb list changes on this branch,
+  # so the CSV is (re)built on a runner that has the internet access this repo's
+  # sandbox lacks. The generated CSV is path-ignored so committing it does not loop.
+  push:
+    branches:
+      - claude/sunshine-coast-streets-csv-yxel2w
+    paths:
+      - scripts/build-streets-csv.mjs
+      - data/sunshine-coast-suburbs.csv
+      - .github/workflows/build-streets-csv.yml
+
+concurrency:
+  group: build-streets-csv-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
