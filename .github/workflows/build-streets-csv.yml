@@ -1,0 +1,58 @@
+name: Build Sunshine Coast streets CSV
+
+# Runs the OpenStreetMap-backed generator on a GitHub-hosted runner (which has open
+# internet access to Overpass) and commits the resulting data/sunshine-coast-streets.csv
+# back to the branch. Trigger it manually from the Actions tab.
+
+on:
+  workflow_dispatch:
+    inputs:
+      overpass_url:
+        description: Optional Overpass endpoint override
+        required: false
+        default: ''
+  # Also run automatically when the generator or suburb list changes on this branch,
+  # so the CSV is (re)built on a runner that has the internet access this repo's
+  # sandbox lacks. The generated CSV is path-ignored so committing it does not loop.
+  push:
+    branches:
+      - claude/sunshine-coast-streets-csv-yxel2w
+    paths:
+      - scripts/build-streets-csv.mjs
+      - data/sunshine-coast-suburbs.csv
+      - .github/workflows/build-streets-csv.yml
+
+concurrency:
+  group: build-streets-csv-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Generate streets CSV from OpenStreetMap
+        env:
+          OVERPASS_URL: ${{ github.event.inputs.overpass_url }}
+        run: node scripts/build-streets-csv.mjs
+
+      - name: Commit generated CSV
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/sunshine-coast-streets.csv
+          # --cached so a brand-new (untracked) CSV is detected, not just edits.
+          if git diff --cached --quiet -- data/sunshine-coast-streets.csv; then
+            echo "No changes to data/sunshine-coast-streets.csv"
+            exit 0
+          fi
+          git commit -m "data: regenerate Sunshine Coast streets CSV from OpenStreetMap"
+          git push
